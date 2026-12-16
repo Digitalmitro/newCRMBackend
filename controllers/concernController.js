@@ -5,6 +5,7 @@ const Admin = require("../models/Admin");
 const Client = require("../models/Client");
 const Notification = require("../models/Notifications");
 const moment = require('moment-timezone');
+const { DAY_START_HOUR } = require("../utils/attendanceDay");
 const { emitToUser, isUserOnline, triggerSoftRefresh } = require("../utils/socket");
 
 const resolveUserEntity = async (id) => {
@@ -234,85 +235,91 @@ const approveConcern = async (req, res) => {
     }
 
     // ── Everything that is not a leave ──────────────────────────────────────
-    // Approving a concern is an acknowledgement only. It must NOT rewrite
-    // punch times or status. (It used to overwrite the day with 10:30-19:30,
-    // a 9h "Full Day" and "On Time" for EVERY non-leave concern type -
-    // including a late punch-in, a general "Employee Concern" or "Other".)
+    // If the employee supplied punch times with the concern, approving it
+    // makes those times the day's punch-in / punch-out, replacing whatever
+    // was recorded. Late / On Time is worked out from the approved punch-in.
+    // A concern without times (general, "Other", "Forgot Clock" from the web)
+    // changes nothing in attendance.
     //
-    // Only a genuine missing-punch correction may add data, and only data
-    // that is missing, using times the employee actually supplied:
-    //   - no record for the day  -> create one from the supplied times
-    //   - record without punch-in -> fill the punch-in
-    //   - open record, no punch-out -> fill the punch-out
-    // Existing punch times and the Late / On Time status are never changed.
+    // ActualPunchIn / ActualPunchOut carry the employee's IST wall-clock time:
+    //   - web portals send an ISO string whose clock fields ARE the wall time
+    //     (the forms shift by the browser offset before toISOString), and its
+    //     date part is the day the form was filled in, not the concern date;
+    //   - the app sends "HH:mm".
+    // So only the HH:mm is used, placed on the concern's attendance day.
     let attendance = null;
-    const concernKind = (concernType || "").toLowerCase();
-    const isPunchCorrection =
-      concernKind.includes("forgot clock") ||
-      concernKind.includes("punch in correction") ||
-      concernKind.includes("punch out correction");
-
-    const parseIST = (v) => {
+    const wallClock = (v) => {
       if (!v) return null;
-      const m = moment.tz(v, ["YYYY-MM-DD hh:mm A", "YYYY-MM-DD HH:mm", moment.ISO_8601], true, "Asia/Kolkata");
-      return m.isValid() ? m : null;
+      const str = String(v).trim();
+      let m = moment(str, ["HH:mm", "H:mm", "hh:mm A", "h:mm A"], true);
+      if (!m.isValid()) m = moment.parseZone(str, moment.ISO_8601, true);
+      return m.isValid() ? { h: m.hours(), mi: m.minutes() } : null;
     };
-    const claimedIn = isPunchCorrection ? parseIST(ActualPunchIn) : null;
-    const claimedOut = isPunchCorrection ? parseIST(ActualPunchOut) : null;
+    // Attendance day D runs DAY_START_HOUR on D to DAY_START_HOUR on D+1, so
+    // a time before DAY_START_HOUR belongs to the next calendar day.
+    const onAttendanceDay = (t) => {
+      const m = moment.tz(concernDateUTC, "YYYY-MM-DD", "Asia/Kolkata").hour(t.h).minute(t.mi).second(0).millisecond(0);
+      if (t.h < DAY_START_HOUR) m.add(1, "day");
+      return m;
+    };
+    const isLateFor = (shiftType, m) => {
+      const h = m.hour(), mi = m.minute();
+      return (
+        (shiftType === "Day" && (h > 10 || (h === 10 && mi > 40))) ||
+        (shiftType === "Night" && (h > 20 || (h === 20 && mi > 10)))
+      );
+    };
     const workStatusFor = (mins) => (mins >= 420 ? "Full Day" : mins >= 300 ? "Half Day" : "Absent");
 
-    if ((claimedIn || claimedOut) && concernDateUTC) {
-      const user = await User.findOne({ _id: user_id });
-      const shiftType = user?.type || "Day";
-      attendance = await Attendance.findOne({ user_id: user_id, currentDate: concernDateUTC });
+    const inTime = !isLeave && concernDateUTC ? wallClock(ActualPunchIn) : null;
+    const outTime = !isLeave && concernDateUTC ? wallClock(ActualPunchOut) : null;
 
-      if (!attendance && claimedIn) {
-        const h = claimedIn.hour(), mi = claimedIn.minute();
-        const late =
-          (shiftType === "Day" && (h > 10 || (h === 10 && mi > 40))) ||
-          (shiftType === "Night" && (h > 20 || (h === 20 && mi > 10)));
-        const mins = claimedOut ? Math.max(claimedOut.diff(claimedIn, "minutes"), 0) : 0;
-        attendance = new Attendance({
-          user_id: user_id,
-          currentDate: concernDateUTC,
-          firstPunchIn: claimedIn.toDate(),
-          punchIn: claimedIn.toDate(),
-          punchOut: claimedOut ? claimedOut.toDate() : undefined,
-          workingTime: mins,
-          shiftType,
-          status: late ? "Late" : "On Time",
-          workStatus: claimedOut ? workStatusFor(mins) : "Absent",
-          ip: "System Generated",
-          isPunchedIn: false,
-          leaveStatus: "Pending",
-          leaveApproved: false,
-        });
-        await attendance.save();
-      } else if (attendance && !attendance.punchIn && claimedIn) {
-        const h = claimedIn.hour(), mi = claimedIn.minute();
-        const late =
-          (shiftType === "Day" && (h > 10 || (h === 10 && mi > 40))) ||
-          (shiftType === "Night" && (h > 20 || (h === 20 && mi > 10)));
-        attendance.firstPunchIn = claimedIn.toDate();
-        attendance.punchIn = claimedIn.toDate();
-        attendance.shiftType = shiftType;
-        attendance.status = late ? "Late" : "On Time";
-        if (claimedOut) {
-          const mins = Math.max(claimedOut.diff(claimedIn, "minutes"), 0);
-          attendance.punchOut = claimedOut.toDate();
-          attendance.workingTime = mins;
-          attendance.workStatus = workStatusFor(mins);
+    if (inTime || outTime) {
+      const user = await User.findOne({ _id: user_id });
+      attendance = await Attendance.findOne({ user_id: user_id, currentDate: concernDateUTC });
+      const shiftType = user?.type || attendance?.shiftType || "Day";
+
+      const approvedIn = inTime ? onAttendanceDay(inTime) : null;
+      const effectiveIn = approvedIn || (attendance?.punchIn ? moment(attendance.punchIn).tz("Asia/Kolkata") : null);
+      let approvedOut = outTime ? onAttendanceDay(outTime) : null;
+      // A punch-out at or before the punch-in is the next morning (night shift).
+      if (approvedOut && effectiveIn && !approvedOut.isAfter(effectiveIn)) approvedOut.add(1, "day");
+
+      if (effectiveIn) {
+        if (!attendance) {
+          attendance = new Attendance({
+            user_id: user_id,
+            currentDate: concernDateUTC,
+            ip: "System Generated",
+            leaveStatus: "Pending",
+            leaveApproved: false,
+          });
         }
-        attendance.isPunchedIn = false;
+        attendance.shiftType = shiftType;
+        if (approvedIn) {
+          attendance.punchIn = approvedIn.toDate();
+          attendance.firstPunchIn = approvedIn.toDate();
+          attendance.status = isLateFor(shiftType, approvedIn) ? "Late" : "On Time";
+          if (attendance.leaveApproved) attendance.leaveApproved = false;
+        }
+        if (approvedOut) attendance.punchOut = approvedOut.toDate();
+
+        const out = approvedOut || (attendance.punchOut ? moment(attendance.punchOut) : null);
+        if (out && out.isAfter(effectiveIn)) {
+          // Approved times define the whole day: one session, in to out.
+          attendance.workingTime = out.diff(effectiveIn, "minutes");
+          attendance.workStatus = workStatusFor(attendance.workingTime);
+          attendance.isPunchedIn = false;
+        } else if (approvedIn) {
+          // Only a punch-in was approved and the day has no usable punch-out.
+          attendance.workingTime = 0;
+          attendance.workStatus = "Absent";
+        }
         await attendance.save();
-      } else if (attendance && attendance.punchIn && !attendance.punchOut && claimedOut) {
-        const mins = Math.max(claimedOut.diff(moment(attendance.punchIn), "minutes"), 0);
-        attendance.punchOut = claimedOut.toDate();
-        attendance.workingTime = (attendance.workingTime || 0) + mins;
-        attendance.workStatus = workStatusFor(attendance.workingTime);
-        attendance.isPunchedIn = false;
-        await attendance.save();
+        await triggerSoftRefresh("Attendence");
       }
+      // Only a punch-out was given and the day has no punch-in to pair it
+      // with: there is nothing valid to record, so attendance is left alone.
     }
     concern.status = "Approved";
     await concern.save();
