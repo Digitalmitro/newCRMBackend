@@ -22,23 +22,40 @@ const resolveUserType = async (userId) => {
   return null;
 };
 
-exports.authMiddleware = (req, res, next) => {
+/**
+ * Whether the identity behind a token still exists: "active", "deactivated"
+ * (soft-deleted employee) or "missing" (deleted admin/client).
+ */
+const getAccountStatus = async (userId) => {
+  const employee = await User.findById(userId).select("isDeleted").lean();
+  if (employee) return employee.isDeleted ? "deactivated" : "active";
+  if (await Admin.exists({ _id: userId })) return "active";
+  if (await Client.exists({ _id: userId })) return "active";
+  return "missing";
+};
+
+const authenticate = (invalidTokenStatus) => (req, res, next) => {
   const token = req.header("Authorization")?.split(" ")[1];
   if (!token) return res.status(401).json({ message: "Unauthorized" });
   jwt.verify(token, process.env.JWT_SECRET, async (err, user) => {
-    if (err) return res.status(403).json({ message: "Forbidden" });
+    if (err) {
+      return res.status(invalidTokenStatus).json({
+        message: invalidTokenStatus === 401 ? "Unauthorized" : "Forbidden",
+      });
+    }
 
-    // Reject access for soft-deleted employees so existing JWTs become useless
-    // immediately when an admin removes them. Other identity types pass through.
+    // Reject tokens of accounts that were deactivated or deleted, so existing
+    // JWTs become useless immediately.
     try {
       if (user?.userId) {
-        const employee = await User.findById(user.userId)
-          .select("isDeleted")
-          .lean();
-        if (employee?.isDeleted) {
-          return res
-            .status(401)
-            .json({ message: "Account has been deactivated." });
+        const status = await getAccountStatus(user.userId);
+        if (status !== "active") {
+          return res.status(401).json({
+            message:
+              status === "deactivated"
+                ? "Account has been deactivated."
+                : "This account no longer exists.",
+          });
         }
       }
     } catch (lookupError) {
@@ -51,5 +68,11 @@ exports.authMiddleware = (req, res, next) => {
     next();
   });
 };
+
+exports.authMiddleware = authenticate(403);
+// Same check, but an invalid/expired token gets 401 instead of the 403 that
+// existing clients of the other routes may rely on.
+exports.authMiddleware401 = authenticate(401);
+exports.getAccountStatus = getAccountStatus;
 
 exports.resolveUserType = resolveUserType;

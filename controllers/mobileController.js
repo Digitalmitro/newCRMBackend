@@ -161,6 +161,42 @@ exports.getMobileProfile = async (req, res) => {
   }
 };
 
+// ─── DELETE /mobile/account ───────────────────────────────────────────────
+// Permanently deletes the caller's own account (any role). The id comes from
+// the token only; anything in the body or query is ignored.
+exports.deleteMyAccount = async (req, res) => {
+  const { deleteAccount, LastSuperAdminError } = require("../utils/accountDeletion");
+  try {
+    const userId = req.user?.userId;
+    if (!userId) return res.status(401).json({ success: false, message: "Unauthorized" });
+
+    const deleted = await deleteAccount(userId);
+    if (!deleted) {
+      return res.status(401).json({ success: false, message: "This account no longer exists." });
+    }
+
+    res.json({ success: true, message: "Account deleted" });
+
+    // The account is gone by now; none of this may turn into an error response.
+    try {
+      const { disconnectUser, triggerSoftRefresh } = require("../utils/socket");
+      disconnectUser(userId, "Your account has been deleted.");
+      triggerSoftRefresh("members");
+    } catch (e) { /* socket optional */ }
+    await deleted.cleanupFiles();
+  } catch (err) {
+    if (err instanceof LastSuperAdminError) {
+      return res.status(409).json({ success: false, message: err.message });
+    }
+    console.error("deleteMyAccount error:", err);
+    if (res.headersSent) return;
+    res.status(500).json({
+      success: false,
+      message: "We couldn't delete your account. Please try again.",
+    });
+  }
+};
+
 // ─── GET /mobile/dashboard ────────────────────────────────────────────────
 // Home screen data in a single API call.
 // Returns: today's attendance, unread DM count, pending tasks count,

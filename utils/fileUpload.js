@@ -39,4 +39,38 @@ const uploadToCloudinary = (fileBuffer, originalName, folder = "uploads") => {
   });
 };
 
-module.exports = { upload, uploadToCloudinary };
+// Splits one of our own upload URLs into what Cloudinary needs to delete it.
+// Returns null for anything else: message text is user-controlled, so only
+// files in our cloud and in the avatar/chat folders are ever eligible.
+const parseCloudinaryUrl = (url) => {
+  const match = /^https?:\/\/res\.cloudinary\.com\/([^/]+)\/(image|video|raw)\/upload\/(?:v\d+\/)?((?:avatars|chat_uploads)\/[^?#]+)/.exec(url || "");
+  if (!match || match[1] !== process.env.CLOUDINARY_CLOUD_NAME) return null;
+  const resourceType = match[2];
+  let publicId;
+  try {
+    publicId = decodeURIComponent(match[3]);
+  } catch (error) {
+    return null;
+  }
+  // Only raw files keep the extension as part of their id.
+  if (resourceType !== "raw") publicId = publicId.replace(/\.[^./]+$/, "");
+  return { key: `${resourceType}:${publicId}`, resourceType, publicId };
+};
+
+// Takes parseCloudinaryUrl() results. The API accepts 100 ids per call.
+const deleteFromCloudinary = async (files) => {
+  for (const resourceType of ["image", "video", "raw"]) {
+    const ids = files
+      .filter((file) => file.resourceType === resourceType)
+      .map((file) => file.publicId);
+    for (let i = 0; i < ids.length; i += 100) {
+      await cloudinary.api.delete_resources(ids.slice(i, i + 100), {
+        resource_type: resourceType,
+        type: "upload",
+        invalidate: true, // also purge the CDN copy
+      });
+    }
+  }
+};
+
+module.exports = { upload, uploadToCloudinary, parseCloudinaryUrl, deleteFromCloudinary };
